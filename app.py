@@ -1,6 +1,10 @@
 """Touchscreen desktop entry point for Syringe Pump Control."""
 
+import argparse
 import csv
+import os
+import sys
+import time
 import tkinter as tk
 from datetime import datetime
 from queue import Empty
@@ -161,7 +165,7 @@ class PumpPage(ttk.Frame):
 
 
 class App:
-    def __init__(self, root):
+    def __init__(self, root, port=None, baud=19200):
         self.root = root
         self.controller = Controller()
         self.pumps = {}
@@ -172,6 +176,7 @@ class App:
         self.urgent = None
         self.running_schedule = False
         self.closing = False
+        self.startup_timer = None
         self.active_address = None
         self.current_tab = "overview"
         self.tab_offset = 0
@@ -190,16 +195,49 @@ class App:
         root.bind("<Escape>", self._escape)
         root.bind("<F11>", lambda _: self._fullscreen(not root.attributes("-fullscreen")))
         root.protocol("WM_DELETE_WINDOW", self.close)
-        self.mode = tk.StringVar(value="Simulation")
-        self.port = tk.StringVar(value="COM3" if root.tk.call("tk", "windowingsystem") == "win32"
-                                 else "/dev/ttyUSB0")
-        self.baud = tk.StringVar(value="19200")
+        self.mode = tk.StringVar(value="Serial" if port else "Simulation")
+        default_port = "COM3" if root.tk.call("tk", "windowingsystem") == "win32" else "/dev/ttyUSB0"
+        self.port = tk.StringVar(value=port or default_port)
+        self.baud = tk.StringVar(value=str(baud))
         self.first = tk.StringVar(value="00")
         self.last = tk.StringVar(value="09")
         self._build()
         self._show_tab("overview")
+        self._log(f"Python {sys.version.split()[0]} · {sys.executable}")
+        if sys.platform.startswith("linux"):
+            import pwd
+            uid = os.geteuid()
+            try:
+                user = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                user = str(uid)
+            self._log(f"Linux user {user} · {os.path.realpath(__file__)}")
+        if port:
+            self._wait_for_port(time.monotonic() + 30)
+        else:
+            self._notice("Simulation · Connect, then scan.")
         self._update_controls()
         root.after(60, self._drain)
+
+    def _wait_for_port(self, deadline):
+        self.startup_timer = None
+        port = self.port.get()
+        if sys.platform.startswith("linux") and not os.path.exists(port):
+            if time.monotonic() >= deadline:
+                self._notice(f"{port} missing after 30 s. Check Setup → List ports, then Connect.", True)
+                self._update_controls()
+                return
+            self._notice(f"Waiting for {port}…")
+            self.startup_timer = self.root.after(500, self._wait_for_port, deadline)
+            return
+        self._connection_action()
+
+    def _cancel_startup(self):
+        if self.startup_timer is not None:
+            self.root.after_cancel(self.startup_timer)
+            self.startup_timer = None
+            self._notice("Automatic connection cancelled.")
+            self._update_controls()
 
     def _escape(self, _):
         if self.ui.stack:
@@ -255,12 +293,11 @@ class App:
         button(footer, 3, "Exit", self.close)
         self.logs = []
         self.activity = None
-        self._notice("Simulation · Connect, then scan.")
 
     def _build_overview(self):
         top = row(self.overview, 0, (20, 35, 25, 20), self.height)
         self._action(top, 0, "setup", "Setup", self._setup)
-        self.link_label = tk.StringVar(value="Simulation")
+        self.link_label = tk.StringVar(value=self.mode.get())
         cell(ttk.Label(top, textvariable=self.link_label, width=1, anchor="center"), 1)
         self._action(top, 2, "connect", "Connect", self._connection_action, "Primary.TButton")
         self._action(top, 3, "scan", "Scan", self._scan)
@@ -567,6 +604,9 @@ class App:
         button(actions, 2 if alternative else 1, label, lambda: finish(action), "Primary.TButton")
 
     def _connection_action(self):
+        if self.startup_timer is not None:
+            self._cancel_startup()
+            return
         if self.connection:
             if self._possibly_running():
                 self._confirm("Disconnect", "Some pump states are active or unknown. Disconnecting "
@@ -574,7 +614,14 @@ class App:
             else:
                 self._job("disconnect")
             return
-        self._job("connect", self.port.get().strip(), int(self.baud.get()), self.mode.get() == "Simulation")
+        port = self.port.get().strip()
+        simulation = self.mode.get() == "Simulation"
+        if not simulation:
+            if not port:
+                self._notice("Choose a serial port in Setup.", True)
+                return
+            self._notice(f"Opening {port} at {self.baud.get()} baud…")
+        self._job("connect", port, int(self.baud.get()), simulation)
 
     def _start(self, address):
         pump = self.pumps[address]
@@ -769,6 +816,7 @@ class App:
         self._job("cancel_schedule", urgent=True)
 
     def close(self):
+        self._cancel_startup()
         if self.pending or self.urgent or self.closing:
             self._notice("Wait for the current command, or use Stop all to interrupt it.")
             return
@@ -796,7 +844,7 @@ class App:
             p.ready and not p.fault and p.state in ("S", "P") for p in self.pumps.values()
         ))
         enabled = {
-            "setup": editable, "connect": editable, "scan": linked and editable,
+            "setup": editable and self.startup_timer is None, "connect": editable, "scan": linked and editable,
             "start_all": editable and ready_all, "stop_all": bool(self.pumps and not self.urgent),
             "direction_all": editable and all_stopped, "legacy": editable and all_stopped,
             "load": editable, "save": editable, "add": editable,
@@ -807,12 +855,19 @@ class App:
         }
         for key, page in self.pump_pages.items():
             page.enable(self.pumps[key], editable, not scheduled and not self.urgent)
-        self.controls["connect"].configure(text="Disconnect" if linked else "Connect")
+        connect_label = "Disconnect" if linked else "Connect"
+        if self.startup_timer is not None:
+            connect_label = "Cancel"
+        self.controls["connect"].configure(text=connect_label)
         for key, allowed in enabled.items():
             self.controls[key].configure(state="normal" if allowed else "disabled")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Syringe Pump Control")
+    parser.add_argument("--port", help="Open this serial port on startup, e.g. /dev/ttyUSB0")
+    parser.add_argument("--baud", type=int, default=19200, choices=BAUD_RATES)
+    options = parser.parse_args()
     root = tk.Tk()
-    App(root)
+    App(root, port=options.port, baud=options.baud)
     root.mainloop()

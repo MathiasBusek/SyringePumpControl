@@ -79,7 +79,9 @@ def open_port(name, baud):
     try:
         import serial
     except ImportError as exc:
-        raise PumpError("Install pyserial with python -m pip install -r requirements.txt.") from exc
+        raise PumpError("This Python cannot import pySerial. Check the Python path in Activity.") from exc
+    if not hasattr(serial, "Serial"):
+        raise PumpError(f"Expected pySerial but imported {getattr(serial, '__file__', 'another serial module')}.")
     try:
         return serial.Serial(
             name, baudrate=baud, bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,

@@ -4,7 +4,7 @@ Python desktop controller for the World Precision Instruments AL‑1000. The Qt 
 
 ## Run on Windows
 
-Extract the ZIP and open PowerShell in the extracted `SyringePumpControl` folder. Use a standard Python 3.10+ installation with Tcl/Tk.
+Extract the ZIP and open PowerShell in the extracted `SyringePumpControl` folder. Use a standard Python 3.9+ installation with Tcl/Tk.
 
 ```powershell
 python app.py
@@ -16,7 +16,7 @@ Simulation is selected by default. Simulated pumps **00** and **02** use µL and
 
 ## Raspberry Pi touchscreen
 
-Copy the whole extracted folder to Raspberry Pi OS with a desktop and Python 3.10 or later. Open a terminal in that folder and run
+Copy the whole extracted folder to Raspberry Pi OS with a desktop and Python 3.9 or later. Open a terminal in that folder and run
 
 ```bash
 sudo apt update
@@ -27,6 +27,26 @@ python3 app.py
 Tap a value to open the built-in keypad. The first digit replaces the selected value. **Cancel** discards the edit. **Done** returns the draft to its field. Tap **Apply** to send that setting to its pump. Drafts stay on their respective tabs. Tap a unit or direction to open the picker. The time keypad includes h, m and s. The serial port field opens a text keyboard. These controls work with the system keyboard disabled. File selection and CSV filenames use the operating system's file dialogs.
 
 Use **Esc** to dismiss the current editor or return to a fixed-size window. **F11** toggles full-screen mode.
+
+### Open a serial port at desktop login
+
+The default launch opens Simulation. To open the serial port automatically, add `--port` to your existing startup command. Use the same port and Python executable that work in your manual session. From the working folder, run `python3 -c 'import sys; print(sys.executable)'` and `realpath app.py` to get both absolute paths.
+
+For example, if the program is installed in your home directory and uses the system Python, the line in a Bash startup script is
+
+```bash
+exec /usr/bin/python3 "$HOME/SyringePumpControl/app.py" --port /dev/ttyUSB0 --baud 19200
+```
+
+In a desktop entry, use absolute paths for both the Python executable and the script. Replace the existing launch line to avoid starting two copies. Linux waits up to 30 seconds for the selected device to appear. **Cancel** stops the wait. The app opens only the requested port. Tap **Scan** to query the pumps. Starting pump motion still requires a user action.
+
+If opening the port fails, check **Activity** for the Python path, Linux account, app path and connection error. Compare these with a manual launch. A successful connection followed by an empty scan means the serial port opened but the pump did not answer the status query.
+
+### If the window does not open
+
+Open a terminal from the Pi's graphical desktop in the extracted folder. Run `python3 --version` and `python3 app.py` to see the startup error. The touchscreen version needs `app.py`, `touch.py`, `controller.py`, `protocol.py` and `schedule.py` together with those exact lowercase filenames.
+
+Run `python3 -m tkinter` to check the graphical environment independently. A small demo window should open. If Python reports a missing tkinter module, install `python3-tk` for the system Python. A display connection error means that the terminal session cannot reach the desktop. Launch from a terminal on the Pi's desktop. Simulation can start without the serial adapter or pySerial.
 
 ## Serial connection
 
