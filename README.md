@@ -10,7 +10,9 @@ Extract the ZIP and open PowerShell in the extracted `SyringePumpControl` folder
 python app.py
 ```
 
-In **Simulation**, select **Connect → Scan**. Simulated pumps **00** and **02** use µL and mL respectively. Try the individual controls or load `example_schedule.csv` and select **Run schedule**. The serial dependency is optional in simulation.
+The app opens full-screen on **Overview**. **Esc** returns to a fixed-size window and **F11** toggles full-screen mode. **Stop all**, **Activity**, and **Exit** are available on both tabs. Activity opens the session log in its own window.
+
+On **Overview**, select **Simulation → Connect → Scan**. Simulated pumps **00** and **02** use µL and mL respectively. Try the individual controls or switch to **Scheduler**, load `example_schedule.csv`, and select **Run schedule**. You can return to Overview to watch the counters during a run. The serial dependency is optional in simulation.
 
 For bench hardware, install pySerial into the same Python environment.
 
@@ -42,7 +44,7 @@ Schedule preflight requires each target pump to be stopped, with **RATE in phase
 Windows validation covered the desktop workflow in simulation and automated tests for addressed framing, timeouts, command ordering, unit changes, Qt CSV compatibility, and schedule execution and cancellation. The simulator represents two basic RATE/STOP pumps. The physical RS‑232 path requires a bench check with the actual pump and adapter, including a controlled water run and verification of the pump's delivered volume and Stop behavior.
 
 - **Safe Mode support.** Add CRC checking, periodic communication, and automatic alarm processing. Basic Mode can leave a moving pump running after a cable disconnect or host failure. Keep the local stop control available during bench operation. An unverified Stop in the app requires local verification.
-- **Exportable run records.** Save timestamped pump acknowledgements, scheduled settings, and final counters for reviewing experiments. The present Activity tab records events for the open session.
+- **Exportable run records.** Save timestamped pump acknowledgements, scheduled settings, and final counters for reviewing experiments. The Activity window records events for the open session.
 - **Syringe profiles.** Replace the legacy rate estimate with validated limits tied to a specific syringe manufacturer, model, and measured diameter.
 
 Run the automated checks with `python -m unittest discover -s tests -v`.

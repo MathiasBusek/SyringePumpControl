@@ -361,7 +361,7 @@ class Controller:
         if address is not None:
             self._stop(self.pumps[address], reset)
         elif self._stop_many(tuple(self.pumps)):
-            raise PumpError("Stop could not be confirmed for every pump. Check the Activity tab and the pumps locally.")
+            raise PumpError("Stop could not be confirmed for every pump. Check Activity and the pumps locally.")
 
     def batch_settings(self, field, targets):
         failed = []
@@ -373,7 +373,7 @@ class Controller:
                 failed.append(f"{address:02d}")
                 self.log(f"Pump {address:02d}: {exc}")
         if failed:
-            raise PumpError(f"Batch change failed for pumps {', '.join(failed)}. Check the Activity tab.")
+            raise PumpError(f"Batch change failed for pumps {', '.join(failed)}. Check Activity for details.")
 
     def _verify_schedule_program(self, pump):
         self._prepare_write(pump)
