@@ -1,5 +1,7 @@
 """Serialized pump control, readback, and elapsed-time schedule execution."""
 
+from __future__ import annotations
+
 import itertools
 import time
 from dataclasses import dataclass, field, replace
