@@ -10,9 +10,25 @@ Extract the ZIP and open PowerShell in the extracted `SyringePumpControl` folder
 python app.py
 ```
 
-The app opens full-screen on **Overview**. **Esc** returns to a fixed-size window and **F11** toggles full-screen mode. **Stop all**, **Activity**, and **Exit** are available on both tabs. Activity opens the session log in its own window.
+The app opens full-screen on **Overview**. Select **Setup** to choose Simulation or Serial, a port, baud rate and the scan range. Select **Done → Connect → Scan**. The first tab lists detected pumps. Tap a row to open the corresponding **Pump** tab. Arrows page through additional tabs on smaller displays. **Scheduler** stays at the right. **Stop all**, **Activity**, and **Exit** stay at the bottom, including while editing. Tap a status message for the full activity log.
 
-On **Overview**, select **Simulation → Connect → Scan**. Simulated pumps **00** and **02** use µL and mL respectively. Try the individual controls or switch to **Scheduler**, load `example_schedule.csv`, and select **Run schedule**. You can return to Overview to watch the counters during a run. The serial dependency is optional in simulation.
+Simulation is selected by default. Simulated pumps **00** and **02** use µL and mL respectively. Try the individual controls or switch to **Scheduler**, load `example_schedule.csv`, and select **Run**. You can return to Overview to watch the counters during a run. The serial dependency is optional in simulation.
+
+## Raspberry Pi touchscreen
+
+Copy the whole extracted folder to Raspberry Pi OS with a desktop and Python 3.10 or later. Open a terminal in that folder and run
+
+```bash
+sudo apt update
+sudo apt install python3-tk python3-serial
+python3 app.py
+```
+
+Tap a value to open the built-in keypad. The first digit replaces the selected value. **Cancel** discards the edit. **Done** returns the draft to its field. Tap **Apply** to send that setting to its pump. Drafts stay on their respective tabs. Tap a unit or direction to open the picker. The time keypad includes h, m and s. The serial port field opens a text keyboard. These controls work with the system keyboard disabled. File selection and CSV filenames use the operating system's file dialogs.
+
+Use **Esc** to dismiss the current editor or return to a fixed-size window. **F11** toggles full-screen mode.
+
+## Serial connection
 
 For bench hardware, install pySerial into the same Python environment.
 
@@ -21,13 +37,13 @@ python -m pip install -r requirements.txt
 python app.py
 ```
 
-Select **Serial**, choose or type the RS‑232 adapter's port, and choose the pump's baud rate. The default is **19200**, matching the Qt application. The port uses 8 data bits, no parity, one stop bit, and flow control off. Connect and scan the desired address range. The software expects pumps already configured in **Basic Mode** using normal addressed communications. Scanning queries status and settings without changing the saved communication mode.
+Choose **Setup → Mode → Serial** by tapping the current mode. Use **List ports** or enter the RS‑232 adapter's port, then choose the pump's baud rate. The default is **19200**, matching the Qt application. The port uses 8 data bits, no parity, one stop bit, and flow control off. Connect and scan the desired address range. The software expects pumps already configured in **Basic Mode** using normal addressed communications. Scanning queries status and settings without changing the saved communication mode.
 
 ## Manual and group controls
 
 - Select a pump address to read its status, syringe inside diameter, flow rate, target volume, direction, and both accumulated volume counters. **Read** refreshes its settings from the device. Each **Apply** action verifies the change by reading the value back.
 - Target volume uses the unit reported by the selected pump. The diameter setting can change that unit. Use **Start** to run the pump's stored program from phase 1, or **Resume** after a pause. A target volume of zero enables continuous pumping for that phase and requires an explicit confirmation.
-- **Stop** halts a running program and typically leaves it paused. Use **Reset pause** to clear that paused run before editing. Changes apply while stopped and require a separate Start. Progress estimates use the selected direction's counter difference since the app started the run.
+- **Stop** halts a running program and typically leaves it paused. Use **End pause** to clear that paused run before editing. Changes apply while stopped and require a separate Start. Progress estimates use the selected direction's counter difference since the app started the run.
 - **Start all** checks the discovered pumps before issuing addressed start commands. **Stop all** tries each discovered pump and reports any unverified stop. Group commands are sent sequentially. Group direction and legacy rates require stopped pumps.
 - **Legacy rate** previews the Qt application's diameter-based estimate, `0.035 × inside diameter²` in mL/min. Check the syringe-specific limits in the manual before applying it as a rate target.
 

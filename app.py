@@ -1,76 +1,163 @@
-"""Desktop entry point for Syringe Pump Control."""
+"""Touchscreen desktop entry point for Syringe Pump Control."""
 
 import csv
 import tkinter as tk
 from datetime import datetime
 from queue import Empty
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, ttk
 
 from controller import Controller, legacy_rate
 from protocol import BAUD_RATES, DIRECTIONS, RATE_UNITS, STATES, VOLUME_UNITS, decimal_text, number
-from schedule import HEADER, address, load_csv, parse_step, save_csv, validate
-
-INK = "#162a3d"
-MUTED = "#536777"
-PAPER = "#edf2f6"
-WHITE = "#ffffff"
-BLUE = "#005d74"
-RED = "#a12639"
-
-
-def styles(root, font, compact):
-    root.configure(background=PAPER)
-    root.option_add("*TEntry.font", font)
-    root.option_add("*TCombobox.font", font)
-    root.option_add("*TCombobox*Listbox.font", font)
-    style = ttk.Style(root)
-    style.theme_use("clam")
-    family, size = font
-    style.configure(".", font=font, background=PAPER, foreground=INK)
-    style.configure("TFrame", background=PAPER)
-    style.configure("TLabel", background=PAPER, foreground=INK)
-    style.configure("Muted.TLabel", foreground=MUTED)
-    style.configure("Title.TLabel", font=(family, int(size * 1.55), "bold"))
-    style.configure("Panel.TFrame", background=WHITE)
-    style.configure("Panel.TLabel", background=WHITE)
-    style.configure("Section.TLabel", background=WHITE, font=(family, size - 3, "bold"))
-    style.configure("Error.TLabel", background=WHITE, foreground=RED)
-    style.configure("TButton", padding=(5, 4) if compact else (10, 7), width=0, background="#e3eaf0",
-                    bordercolor="#bacbd5", lightcolor="#bacbd5", darkcolor="#bacbd5")
-    style.configure("Primary.TButton", background=BLUE, foreground=WHITE)
-    style.configure("Stop.TButton", background=RED, foreground=WHITE)
-    for theme, active in (("TButton", "#cddce6"), ("Primary.TButton", "#08758b"),
-                          ("Stop.TButton", "#b7394b")):
-        style.map(theme, background=[("disabled", "#e7ebee"), ("active", active)],
-                  foreground=[("disabled", "#677680")])
-    style.configure("Treeview", rowheight=abs(size) * 2 + 4, background=WHITE, fieldbackground=WHITE)
-    style.configure("Treeview.Heading", padding=(2, 5), font=(family, size, "bold"))
-    style.map("Treeview", background=[("selected", "#d4e8ef")],
-              foreground=[("selected", INK)])
-    style.configure("TNotebook", background=PAPER, borderwidth=0)
-    tab_padding = (18, 5 if compact else 9)
-    style.configure("TNotebook.Tab", padding=tab_padding, font=(family, size, "bold"))
-    style.map("TNotebook.Tab", padding=[("selected", tab_padding)],
-              background=[("selected", BLUE), ("!selected", "#dce6ee")],
-              foreground=[("selected", WHITE), ("!selected", INK)])
-    style.configure("Horizontal.TProgressbar", background=BLUE, troughcolor="#e6edf2")
+from schedule import address, load_csv, parse_step, save_csv, validate
+from touch import INK, MUTED, PAPER, RED, TouchPanels, button, cell, row, styles, table
 
 
 def show_value(value):
     return decimal_text(value) if value is not None else "—"
 
 
-def table(parent, columns, widths, height):
-    frame = ttk.Frame(parent, style="Panel.TFrame")
-    tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse", height=height)
-    scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-    tree.configure(yscrollcommand=scrollbar.set)
-    for name, width in zip(columns, widths):
-        tree.heading(name, text=name)
-        tree.column(name, width=width, minwidth=width - 15, anchor="w")
-    tree.pack(side="left", fill="both", expand=True)
-    scrollbar.pack(side="right", fill="y")
-    return frame, tree
+def volumes(pump):
+    if pump.fault:
+        return "—", "—"
+    unit = VOLUME_UNITS.get(pump.counter_unit, "")
+    return tuple(f"{show_value(v)} {unit}" for v in (pump.infused, pump.withdrawn))
+
+
+class PumpPage(ttk.Frame):
+    """One pump's editable draft and its last confirmed settings."""
+
+    def __init__(self, app, address):
+        super().__init__(app.pages)
+        self.app = app
+        self.address = address
+        self.loaded = None
+        self.control_state = None
+        self.fields = {}
+        self.editors = []
+        self.actions = {}
+        self.rate_unit = tk.StringVar()
+        self.volume_unit = tk.StringVar()
+        self.summary = tk.StringVar()
+        self.columnconfigure(0, weight=1)
+        status = ttk.Frame(self, height=abs(app.font[1]) + 20)
+        status.grid(row=0, column=0, sticky="nsew")
+        status.pack_propagate(False)
+        self.status = ttk.Label(status, textvariable=self.summary, width=1, anchor="center")
+        self.status.pack(fill="both", expand=True)
+        self.progress = ttk.Progressbar(status, maximum=100, length=1)
+        self.progress.pack(fill="x")
+        for index, (field, title) in enumerate((
+            ("diameter", "Inside diameter"), ("rate", "Flow rate"),
+            ("volume", "Target volume"), ("direction", "Direction"),
+        ), 1):
+            line = row(self, index, (31, 31, 19, 19), app.height, stretch=True)
+            cell(ttk.Label(line, text=title, width=1), 0)
+            value = self.fields[field] = tk.StringVar()
+            if field == "direction":
+                choices = {label: label for label in ("Infuse", "Withdraw")}
+                editor = button(line, 1, value, lambda: app.ui.choose("Direction", choices, value.set),
+                                "Field.TButton")
+                editor.grid_configure(columnspan=2)
+            else:
+                editor = button(line, 1, value,
+                                lambda v=value, name=title: app.ui.keyboard(name, v), "Field.TButton")
+            self.editors.append(editor)
+            if field == "rate":
+                units = {unit: unit for unit in RATE_UNITS.values()}
+                self.editors.append(button(line, 2, self.rate_unit, lambda: app.ui.choose(
+                    "Flow rate unit", units, self.rate_unit.set), "Field.TButton"))
+            elif field == "diameter":
+                cell(ttk.Label(line, text="mm", anchor="center"), 2)
+            elif field == "volume":
+                cell(ttk.Label(line, textvariable=self.volume_unit, anchor="center", width=1), 2)
+            self.editors.append(button(line, 3, "Apply", lambda k=field: self.apply(k), "Primary.TButton"))
+        line = row(self, 5, (20, 16, 20, 16, 28), app.height)
+        self.actions["start"] = button(line, 0, "Start", lambda: app._start(address), "Primary.TButton")
+        self.actions["stop"] = button(line, 1, "Stop", lambda: app._stop(address), "Stop.TButton")
+        self.actions["reset"] = button(line, 2, "End pause", lambda: app._stop(address, True))
+        self.actions["read"] = button(line, 3, "Read", self.read)
+        self.actions["clear"] = button(line, 4, "Clear counter", lambda: app._clear(address))
+
+    def load(self, pump):
+        settings = pump.settings()
+        for target, indexes, value in (
+            (self.fields["diameter"], (0,), show_value(pump.diameter)),
+            (self.fields["rate"], (1, 2), show_value(pump.rate)),
+            (self.rate_unit, (2,), RATE_UNITS.get(pump.rate_unit, "")),
+            (self.fields["volume"], (3, 4), show_value(pump.volume)),
+            (self.volume_unit, (4,), VOLUME_UNITS.get(pump.volume_unit, "")),
+            (self.fields["direction"], (5,), DIRECTIONS.get(pump.direction, "")),
+        ):
+            if self.loaded is None or any(self.loaded[i] != settings[i] for i in indexes):
+                target.set(value)
+        self.loaded = settings
+
+    def display(self, pump):
+        if pump.settings() != self.loaded:
+            self.load(pump)
+        progress = pump.progress() if not pump.fault else None
+        self.progress.configure(value=progress or 0)
+        state = STATES[pump.state]
+        if pump.fault:
+            text = f"Pump {self.address:02d}   {state} · Check Activity"
+        else:
+            infused, withdrawn = volumes(pump)
+            suffix = " · Continuous" if pump.volume == 0 else ""
+            if progress is not None:
+                suffix = f" · {progress:.0f}%"
+            text = f"{self.address:02d} · {state}{suffix}    In {infused}    Out {withdrawn}"
+        self.status.configure(style="Error.TLabel" if pump.fault else "TLabel")
+        self.summary.set(text)
+
+    def enable(self, pump, editable, allow_stop):
+        state = (pump.state, pump.ready, bool(pump.fault), editable, allow_stop)
+        if self.control_state == state:
+            return
+        self.control_state = state
+        stopped = bool(editable and pump.ready and not pump.fault and pump.state == "S")
+        for editor in self.editors:
+            editor.configure(state="normal" if stopped else "disabled")
+        self.actions["start"].configure(text="Resume" if pump.state == "P" else "Start")
+        enabled = {
+            "start": editable and pump.ready and not pump.fault and pump.state in ("S", "P"),
+            "stop": allow_stop and pump.state not in ("S", "P"),
+            "reset": editable and pump.state == "P",
+            "read": editable,
+            "clear": stopped,
+        }
+        for key, allowed in enabled.items():
+            self.actions[key].configure(state="normal" if allowed else "disabled")
+
+    def read(self):
+        self.loaded = None
+        self.load(self.app.pumps[self.address])
+        self.app._job("refresh", self.address)
+
+    def apply(self, field):
+        value = self.fields[field].get()
+        unit = ""
+        try:
+            if field == "direction":
+                value = self.app._code(DIRECTIONS, value)
+            else:
+                value = number(value)
+                if field == "volume":
+                    unit = self.app.pumps[self.address].volume_unit
+                elif field == "rate":
+                    unit = self.app._code(RATE_UNITS, self.rate_unit.get())
+        except ValueError as exc:
+            self.app._notice(str(exc), True)
+            return
+        self.app._job("set_value", self.address, field, value, unit)
+
+    def has_draft(self, pump):
+        try:
+            numeric = any(number(self.fields[key].get()) != getattr(pump, key)
+                          for key in ("diameter", "rate", "volume"))
+        except ValueError:
+            return True
+        return (numeric or self.fields["direction"].get() != DIRECTIONS.get(pump.direction, "")
+                or self.rate_unit.get() != RATE_UNITS.get(pump.rate_unit, ""))
 
 
 class App:
@@ -78,6 +165,7 @@ class App:
         self.root = root
         self.controller = Controller()
         self.pumps = {}
+        self.pump_pages = {}
         self.steps = []
         self.connection = ""
         self.pending = None
@@ -85,28 +173,39 @@ class App:
         self.running_schedule = False
         self.closing = False
         self.active_address = None
-        self.loaded_settings = None
+        self.current_tab = "overview"
+        self.tab_offset = 0
         self.controls = {}
         self.root.title("Syringe Pump Control")
-        screen_width = root.winfo_screenwidth()
-        screen_height = root.winfo_screenheight()
-        # Choose a layout once. Telemetry and tab changes never change the window size.
-        self.compact = screen_width < 1050 or screen_height < 650
-        self.gap = 6 if self.compact else 14
-        pixels = max(12, min(20, screen_width // 76, screen_height // 45))
-        family = "Segoe UI" if root.tk.call("tk", "windowingsystem") == "win32" else "DejaVu Sans"
-        self.font = (family, -pixels)
-        self.window_size = f"{min(1600, screen_width - 24)}x{min(950, screen_height - 82)}"
+        width, height = root.winfo_screenwidth(), root.winfo_screenheight()
+        pixels = max(24, min(36, width // 34, height // 20))
+        self.font = ("Segoe UI" if root.tk.call("tk", "windowingsystem") == "win32" else "DejaVu Sans",
+                     -pixels)
+        self.height = max(62, min(90, height // 8 + 2))
+        self.window_size = f"{min(1600, width - 24)}x{min(950, height - 82)}"
+        self.tab_count = max(2, (min(width - 24, 1600) - 16 * pixels - 132) // (5 * pixels))
+        styles(root, self.font, self.height)
         root.geometry(self.window_size)
         root.attributes("-fullscreen", True)
-        root.bind("<Escape>", lambda _: self._fullscreen(False))
+        root.bind("<Escape>", self._escape)
         root.bind("<F11>", lambda _: self._fullscreen(not root.attributes("-fullscreen")))
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-        styles(root, self.font, self.compact)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.mode = tk.StringVar(value="Simulation")
+        self.port = tk.StringVar(value="COM3" if root.tk.call("tk", "windowingsystem") == "win32"
+                                 else "/dev/ttyUSB0")
+        self.baud = tk.StringVar(value="19200")
+        self.first = tk.StringVar(value="00")
+        self.last = tk.StringVar(value="09")
         self._build()
-        self._mode_changed()
+        self._show_tab("overview")
         self._update_controls()
-        self.root.after(60, self._drain)
+        root.after(60, self._drain)
+
+    def _escape(self, _):
+        if self.ui.stack:
+            self.ui.close()
+        else:
+            self._fullscreen(False)
 
     def _fullscreen(self, enabled):
         if enabled:
@@ -117,213 +216,215 @@ class App:
             self.root.geometry(self.window_size)
             self.root.resizable(False, False)
 
-    def _button(self, parent, key, label, action, style="TButton"):
-        button = ttk.Button(parent, text=label, command=action, style=style)
-        self.controls[key] = button
-        return button
+    def _action(self, line, index, key, label, action, style="TButton"):
+        self.controls[key] = button(line, index, label, action, style)
 
     def _build(self):
-        body = ttk.Frame(self.root, padding=self.gap)
+        body = ttk.Frame(self.root)
         body.pack(fill="both", expand=True)
+        body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=1)
-        body.rowconfigure(1, weight=1)
-        header = ttk.Frame(body)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, self.gap))
-        header.columnconfigure(1, weight=1)
-        ttk.Label(header, text="Syringe Pump Control", style="Title.TLabel").grid(row=0, column=0)
-        self.link_label = tk.StringVar(value="Disconnected")
-        ttk.Label(header, textvariable=self.link_label, style="Muted.TLabel", width=1,
-                  anchor="e").grid(row=0, column=1, sticky="ew", padx=self.gap)
-        self._button(header, "stop_all", "Stop all", self._stop, "Stop.TButton").grid(row=0, column=2)
-        ttk.Button(header, text="Activity", command=self._show_activity).grid(row=0, column=3, padx=self.gap)
-        ttk.Button(header, text="Exit", command=self.close).grid(row=0, column=4)
+        workspace = ttk.Frame(body)
+        workspace.grid(row=0, column=0, sticky="nsew")
+        self.ui = TouchPanels(workspace, self.font, self.height)
+        self.nav = ttk.Frame(workspace, height=self.height)
+        self.nav.pack(fill="x")
+        self.nav.grid_propagate(False)
+        self.nav.rowconfigure(0, weight=1)
+        self.pages = ttk.Frame(workspace)
+        self.pages.pack(fill="both", expand=True)
+        self.overview = ttk.Frame(self.pages)
+        self.scheduler = ttk.Frame(self.pages)
+        self._build_overview()
+        self._build_scheduler()
+        footer = row(body, 1, (52, 16, 19, 13), self.height)
+        # Fit two whole lines even on platforms with taller default font metrics.
+        notice_font = tkfont.Font(root=self.root, family=self.font[0], size=self.font[1])
+        for size in range(self.font[1], -15):
+            notice_font.configure(size=size)
+            if notice_font.metrics("linespace") * 2 <= self.height - 4:
+                break
+        self.notice_font = notice_font
+        self.notice = tk.Text(footer, height=2, width=1, wrap="word", borderwidth=0, pady=0,
+                              highlightthickness=0, font=notice_font, background=PAPER,
+                              foreground=MUTED, takefocus=False, cursor="hand2")
+        cell(self.notice, 0)
+        self.notice.bind("<Button-1>", lambda _: self._show_activity())
+        button(footer, 1, "Activity", self._show_activity)
+        self._action(footer, 2, "stop_all", "Stop all", self._stop_all, "Stop.TButton")
+        button(footer, 3, "Exit", self.close)
+        self.logs = []
+        self.activity = None
+        self._notice("Simulation · Connect, then scan.")
 
-        self.tabs = ttk.Notebook(body)
-        self.tabs.grid(row=1, column=0, sticky="nsew")
-        overview = ttk.Frame(self.tabs, padding=(0, self.gap, 0, 0))
-        scheduler = ttk.Frame(self.tabs, padding=self.gap, style="Panel.TFrame")
-        self.tabs.add(overview, text="Overview")
-        self.tabs.add(scheduler, text="Scheduler")
-        overview.columnconfigure(0, weight=1)
-        overview.rowconfigure(1, weight=1)
-        self._build_connection(overview)
-        self._build_pumps(overview)
-        self._build_scheduler(scheduler)
-        self._build_activity()
-
-        footer = ttk.Frame(body)
-        footer.grid(row=2, column=0, sticky="ew", pady=(self.gap, 0))
-        # Give long notices two fixed lines and a scrollbar instead of moving the controls.
-        self.notice = tk.Text(footer, height=2, width=1, wrap="word", borderwidth=0,
-                              highlightthickness=0, font=self.font, background=PAPER,
-                              foreground=MUTED, takefocus=False)
-        scroll = ttk.Scrollbar(footer, orient="vertical", command=self.notice.yview)
-        self.notice.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.notice.pack(side="left", fill="x", expand=True)
-        self._notice("Simulation mode is selected. Connect and scan to try the controls.")
-
-    def _build_connection(self, parent):
-        conn = ttk.Frame(parent, style="Panel.TFrame", padding=self.gap)
-        conn.grid(row=0, column=0, sticky="ew", pady=(0, self.gap))
-        self.mode = tk.StringVar(value="Simulation")
-        self.port = tk.StringVar(value="COM3")
-        self.baud = tk.StringVar(value="19200")
-        self.first = tk.StringVar(value="00")
-        self.last = tk.StringVar(value="09")
-        self.mode_box = ttk.Combobox(conn, textvariable=self.mode, values=("Simulation", "Serial"),
-                                     width=10, state="readonly")
-        self.mode_box.bind("<<ComboboxSelected>>", self._mode_changed)
-        self.mode_box.pack(side="left", padx=(0, 8))
-        self.port_box = ttk.Combobox(conn, textvariable=self.port, width=13)
-        self.port_box.pack(side="left")
-        self._button(conn, "ports", "Ports", self._ports).pack(side="left", padx=5)
-        self.baud_box = ttk.Combobox(conn, textvariable=self.baud, values=BAUD_RATES, width=6)
-        self.baud_box.pack(side="left")
-        ttk.Label(conn, text="baud", style="Panel.TLabel").pack(side="left", padx=(4, 8))
-        connect = self._button(conn, "connect", "Connect", self._connection_action, "Primary.TButton")
-        connect.configure(width=10)
-        connect.pack(side="left")
-        self._button(conn, "scan", "Scan", self._scan).pack(side="right")
-        self.last_entry = ttk.Entry(conn, width=3, textvariable=self.last)
-        self.last_entry.pack(side="right", padx=(5, 8))
-        ttk.Label(conn, text="to", style="Panel.TLabel").pack(side="right")
-        self.first_entry = ttk.Entry(conn, width=3, textvariable=self.first)
-        self.first_entry.pack(side="right", padx=5)
-        ttk.Label(conn, text="Addresses", style="Panel.TLabel").pack(side="right")
-
-    def _build_pumps(self, parent):
-        pumps = ttk.Frame(parent)
-        pumps.grid(row=1, column=0, sticky="nsew")
-        pumps.rowconfigure(0, weight=1)
-        pumps.columnconfigure(0, weight=46, uniform="panes")
-        pumps.columnconfigure(1, weight=54, uniform="panes")
-        overview = ttk.Frame(pumps, padding=self.gap, style="Panel.TFrame")
-        overview.grid(row=0, column=0, sticky="nsew", padx=(0, self.gap))
-        overview.columnconfigure(0, weight=1)
-        overview.rowconfigure(1, weight=1)
-        ttk.Label(overview, text="Pump network", style="Section.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, self.gap)
-        )
-        frame, self.pump_list = table(overview, ("Address", "Status", "Infused", "Withdrawn"),
-                                      (58, 95, 78, 82), 2)
+    def _build_overview(self):
+        top = row(self.overview, 0, (20, 35, 25, 20), self.height)
+        self._action(top, 0, "setup", "Setup", self._setup)
+        self.link_label = tk.StringVar(value="Simulation")
+        cell(ttk.Label(top, textvariable=self.link_label, width=1, anchor="center"), 1)
+        self._action(top, 2, "connect", "Connect", self._connection_action, "Primary.TButton")
+        self._action(top, 3, "scan", "Scan", self._scan)
+        self.overview.rowconfigure(1, weight=1)
+        frame, self.pump_list = table(self.overview, ("Pump", "Status", "Infused", "Withdrawn"),
+                                      (100, 215, 185, 190), self.height)
         frame.grid(row=1, column=0, sticky="nsew")
-        self.pump_list.bind("<<TreeviewSelect>>", lambda _: self._show_selected())
-        batch = ttk.Frame(overview, style="Panel.TFrame")
-        batch.grid(row=2, column=0, sticky="ew", pady=(self.gap, 0))
-        for key, label, action, style in (
-            ("start_all", "Start all", self._start_all, "TButton"),
-            ("direction_all", "Set direction…", self._direction_all, "TButton"),
-            ("legacy", "Legacy rate…", self._legacy, "TButton"),
-        ):
-            self._button(batch, key, label, action, style).pack(side="left", padx=(0, 5))
+        self.pump_list.bind("<ButtonRelease-1>", self._open_row)
+        self.pump_list.bind("<Return>", self._open_row)
+        batch = row(self.overview, 2, (1, 1, 1), self.height)
+        self._action(batch, 0, "start_all", "Start all", self._start_all)
+        self._action(batch, 1, "direction_all", "Set direction", self._direction_all)
+        self._action(batch, 2, "legacy", "Legacy rate", self._legacy)
 
-        panel = ttk.Frame(pumps, padding=self.gap, style="Panel.TFrame")
-        panel.grid(row=0, column=1, sticky="nsew")
-        panel.columnconfigure(1, weight=1)
-        for row in range(2, 6):
-            panel.rowconfigure(row, weight=1, uniform="settings")
-        self.selected_label = tk.StringVar(value="Pump settings")
-        self.pump_info = tk.StringVar(value="Select an address after scanning.")
-        ttk.Label(panel, textvariable=self.selected_label, style="Section.TLabel", width=1).grid(
-            row=0, column=0, columnspan=4, sticky="ew"
-        )
-        self.pump_status = ttk.Label(panel, textvariable=self.pump_info, style="Panel.TLabel", width=1)
-        self.pump_status.grid(
-            row=1, column=0, columnspan=4, sticky="ew", pady=(0, 3)
-        )
-        self.fields = {}
-        self.field_widgets = {}
-        self.rate_unit = tk.StringVar()
-        self.volume_unit = tk.StringVar()
-        for row, key, label in ((2, "diameter", "Inside diameter"), (3, "rate", "Flow rate"),
-                                (4, "volume", "Target volume"), (5, "direction", "Direction")):
-            ttk.Label(panel, text=label, style="Panel.TLabel").grid(row=row, column=0, sticky="w")
-            value = self.fields[key] = tk.StringVar()
-            if key == "direction":
-                widget = ttk.Combobox(panel, width=6, textvariable=value, values=tuple(DIRECTIONS.values()))
-            else:
-                widget = ttk.Entry(panel, width=6, textvariable=value)
-            self.field_widgets[key] = widget
-            widget.grid(row=row, column=1, sticky="ew", padx=(8, 4), pady=2)
-            if key == "diameter":
-                ttk.Label(panel, text="mm", style="Panel.TLabel").grid(row=row, column=2, sticky="w")
-            elif key == "rate":
-                self.unit_box = ttk.Combobox(panel, textvariable=self.rate_unit, width=7,
-                                             values=tuple(RATE_UNITS.values()))
-                self.unit_box.grid(row=row, column=2, sticky="ew")
-            elif key == "volume":
-                ttk.Label(panel, textvariable=self.volume_unit, style="Panel.TLabel", width=4).grid(
-                    row=row, column=2, sticky="w"
-                )
-            self._button(panel, key, "Apply", lambda field=key: self._apply(field)).grid(
-                row=row, column=3, sticky="e", padx=(4, 0)
-            )
-        progress_row = ttk.Frame(panel, style="Panel.TFrame")
-        progress_row.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(3, self.gap))
-        self.progress = ttk.Progressbar(progress_row, mode="determinate", maximum=100)
-        self.progress.pack(side="left", fill="x", expand=True)
-        self.progress_label = tk.StringVar(value="No run progress")
-        ttk.Label(progress_row, textvariable=self.progress_label, style="Panel.TLabel", width=24,
-                  anchor="e").pack(side="right", padx=(5, 0))
-        actions = ttk.Frame(panel, style="Panel.TFrame")
-        actions.grid(row=7, column=0, columnspan=4, sticky="ew")
-        for key, label, action, style in (
-            ("start", "Start", self._start, "Primary.TButton"),
-            ("stop", "Stop", lambda: self._stop(self.active_address), "Stop.TButton"),
-            ("reset", "Reset pause", lambda: self._stop(self.active_address, True), "TButton"),
-            ("refresh", "Read", self._refresh, "TButton"),
-            ("clear", "Clear counter…", self._clear, "TButton"),
-        ):
-            button = self._button(actions, key, label, action, style)
-            if key == "start":
-                button.configure(width=7)
-            button.pack(side="left", padx=(0, 4))
+    def _open_row(self, event):
+        if event.keysym == "Return":
+            key = self.pump_list.focus()
+        else:
+            if self.pump_list.dragged:
+                return
+            key = self.pump_list.identify_row(event.y)
+        if key and int(key) in self.pumps:
+            self._show_tab(int(key))
 
-    def _build_scheduler(self, schedule):
+    def _draw_tabs(self):
+        for widget in self.nav.winfo_children():
+            widget.destroy()
+        for col in range(self.nav.grid_size()[0]):
+            self.nav.columnconfigure(col, weight=0, minsize=0, uniform="")
+        keys = sorted(self.pump_pages)
+        paging = len(keys) > self.tab_count
+        if not paging:
+            self.tab_offset = 0
+        visible = keys[self.tab_offset:self.tab_offset + self.tab_count]
+        items = [("overview", "Overview", 16)]
+        if paging:
+            items.append(("back", "‹", 6))
+        for key in visible:
+            items.append((key, f"Pump {key:02d}", 13))
+        if paging:
+            items.append(("next", "›", 6))
+        items.append(("scheduler", "Scheduler", 17))
+        for col, (key, title, weight) in enumerate(items):
+            self.nav.columnconfigure(col, weight=weight, uniform="tabs")
+            style = "Primary.TButton" if key == self.current_tab else "Tab.TButton"
+            tab = button(self.nav, col, title, lambda k=key: self._show_tab(k), style)
+            if ((key == "back" and self.tab_offset == 0)
+                    or (key == "next" and self.tab_offset + len(visible) >= len(keys))):
+                tab.configure(state="disabled")
+
+    def _show_tab(self, key):
+        keys = sorted(self.pump_pages)
+        if key in ("back", "next"):
+            direction = 1 if key == "next" else -1
+            self.tab_offset = max(0, self.tab_offset + direction * self.tab_count)
+            if isinstance(self.current_tab, int):
+                self._show_tab(keys[self.tab_offset])
+                return
+            self._draw_tabs()
+            return
+        if key == "overview":
+            page = self.overview
+        elif key == "scheduler":
+            page = self.scheduler
+        else:
+            page = self.pump_pages[key]
+            self.active_address = key
+            self.pump_list.selection_set(str(key))
+            self.pump_list.focus(str(key))
+            self.pump_list.see(str(key))
+            self.tab_offset = keys.index(key) // self.tab_count * self.tab_count
+        self.current_tab = key
+        for child in self.pages.place_slaves():
+            child.place_forget()
+        page.place(x=0, y=0, relwidth=1, relheight=1)
+        page.focus_set()
+        self._draw_tabs()
+
+    def _setup(self):
+        panel = self.ui.open()
+        line = row(panel, 0, (3, 1), self.height)
+        cell(ttk.Label(line, text="Connection settings", style="Heading.TLabel"), 0)
+        button(line, 1, "Done", self.ui.close, "Primary.TButton")
+        line = row(panel, 1, (2, 3, 2, 3), self.height, True)
+        cell(ttk.Label(line, text="Mode"), 0)
+        mode = button(line, 1, self.mode, lambda: self.ui.choose(
+            "Mode", {"Simulation": "Simulation", "Serial": "Serial"}, change_mode), "Field.TButton")
+        cell(ttk.Label(line, text="Baud", anchor="center"), 2)
+        baud = button(line, 3, self.baud, lambda: self.ui.choose(
+            "Baud rate", {str(b): str(b) for b in BAUD_RATES}, self.baud.set), "Field.TButton")
+        line = row(panel, 2, (2, 5, 3), self.height, True)
+        cell(ttk.Label(line, text="Port"), 0)
+        port = button(line, 1, self.port, lambda: self.ui.keyboard("Serial port", self.port, "text"),
+                      "Field.TButton")
+        ports = button(line, 2, "List ports", self._ports)
+        line = row(panel, 3, (3, 2, 3, 2), self.height, True)
+        for col, label, var in ((0, "Scan from", self.first), (2, "Scan to", self.last)):
+            cell(ttk.Label(line, text=label, anchor="center"), col)
+            button(line, col + 1, var, lambda v=var, t=label: self.ui.keyboard(t, v, "address"),
+                   "Field.TButton")
+        mode.configure(state="disabled" if self.connection else "normal")
+
+        def change_mode(value):
+            self.mode.set(value)
+            state = "normal" if value == "Serial" and not self.connection else "disabled"
+            for control in (port, ports, baud):
+                control.configure(state=state)
+            self.link_label.set(self.port.get() if self.connection and value == "Serial" else value)
+
+        change_mode(self.mode.get())
+
+    def _ports(self):
+        try:
+            from serial.tools.list_ports import comports
+            ports = [port.device for port in sorted(comports())]
+        except (ImportError, OSError) as exc:
+            self._notice(f"Could not list ports. Install pyserial or type the port manually. {exc}", True)
+            return
+        if ports:
+            self.ui.choose("Serial port", {name: name for name in ports}, self.port.set)
+        else:
+            self._notice("No serial ports found.", True)
+
+    def _build_scheduler(self):
         self.schedule_status = tk.StringVar(value="Ready")
-        bar = ttk.Frame(schedule, style="Panel.TFrame")
-        bar.pack(fill="x", pady=(0, 7))
-        for key, label, action in (
+        bar = row(self.scheduler, 0, (1, 1, 1, 1, 1), self.height)
+        for i, (key, label, action) in enumerate((
             ("load", "Load CSV", self._load), ("save", "Save CSV", self._save),
-            ("add", "Add row", self._edit), ("edit", "Edit row", lambda: self._edit(True)),
+            ("add", "Add", self._edit), ("edit", "Edit", lambda: self._edit(True)),
             ("remove", "Remove", self._remove),
-        ):
-            self._button(bar, key, label, action).pack(side="left", padx=(0, 5))
-        self._button(bar, "cancel", "Cancel schedule", self._cancel, "Stop.TButton").pack(side="right")
-        self._button(bar, "run", "Run schedule", self._run, "Primary.TButton").pack(side="right", padx=5)
-        frame, self.schedule_list = table(schedule, HEADER, (85, 121, 130, 90, 90, 100), 3)
-        frame.pack(fill="both", expand=True)
+        )):
+            self._action(bar, i, key, label, action)
+        self.scheduler.rowconfigure(1, weight=1)
+        frame, self.schedule_list = table(self.scheduler, ("Time (s)", "Pump", "Target", "Rate", "Unit", "Dir."),
+                                          (118, 90, 174, 104, 100, 88), self.height)
+        frame.grid(row=1, column=0, sticky="nsew")
         self.schedule_list.bind("<<TreeviewSelect>>", lambda _: self._update_controls())
         self.schedule_list.bind("<Double-1>", self._edit_event)
-        ttk.Label(schedule, textvariable=self.schedule_status, style="Panel.TLabel", width=1).pack(
-            fill="x", pady=(self.gap, 0)
-        )
-
-    def _build_activity(self):
-        self.activity_window = tk.Toplevel(self.root)
-        self.activity_window.withdraw()
-        self.activity_window.title("Pump activity")
-        self.activity_window.transient(self.root)
-        self.activity_window.protocol("WM_DELETE_WINDOW", self.activity_window.withdraw)
-        self.activity_window.bind("<Escape>", lambda _: self.activity_window.withdraw())
-        activity = ttk.Frame(self.activity_window, padding=8, style="Panel.TFrame")
-        activity.pack(fill="both", expand=True)
-        ttk.Button(activity, text="Close", command=self.activity_window.withdraw).pack(
-            side="bottom", anchor="e", pady=(6, 0)
-        )
-        scroll = ttk.Scrollbar(activity, orient="vertical")
-        self.activity = tk.Text(activity, height=14, width=72, wrap="word", borderwidth=0, font=self.font,
-                                padx=7, pady=5, foreground=INK, yscrollcommand=scroll.set)
-        self.activity.configure(state="disabled")
-        scroll.configure(command=self.activity.yview)
-        scroll.pack(side="right", fill="y")
-        self.activity.pack(side="left", fill="both", expand=True)
+        actions = row(self.scheduler, 2, (48, 23, 29), self.height)
+        self.status_label = cell(ttk.Label(actions, textvariable=self.schedule_status, width=1), 0)
+        self.status_label.bind("<Configure>", lambda event: self.status_label.configure(
+            wraplength=max(1, event.width - 6)))
+        self._action(actions, 1, "run", "Run", self._run, "Primary.TButton")
+        self._action(actions, 2, "cancel", "Cancel run", self._cancel, "Stop.TButton")
 
     def _show_activity(self):
-        self.activity_window.deiconify()
-        self.activity_window.lift()
-        self.activity.focus_set()
+        if self.activity is not None and self.activity.winfo_exists():
+            self.ui.close()
+            return
+        panel = self.ui.open()
+        top = row(panel, 0, (3, 1), self.height)
+        cell(ttk.Label(top, text="Activity", style="Heading.TLabel"), 0)
+        button(top, 1, "Close", self.ui.close)
+        panel.rowconfigure(1, weight=1)
+        frame = ttk.Frame(panel)
+        frame.grid(row=1, column=0, sticky="nsew")
+        self.activity = tk.Text(frame, height=1, width=1, wrap="word", font=self.font, foreground=INK)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.activity.yview)
+        scroll.pack(side="right", fill="y")
+        self.activity.configure(yscrollcommand=scroll.set)
+        self.activity.pack(fill="both", expand=True)
+        self.activity.insert("end", "".join(self.logs))
+        self.activity.see("end")
+        self.activity.configure(state="disabled")
 
     def _notice(self, text, error=False):
         self.notice.configure(state="normal", foreground=RED if error else MUTED)
@@ -331,15 +432,21 @@ class App:
         self.notice.insert("1.0", text)
         self.notice.yview_moveto(0)
         self.notice.configure(state="disabled")
+        if not self.logs or self.logs[-1][11:] != text + "\n":
+            self._log(text)
 
     def _log(self, text):
-        self.activity.configure(state="normal")
-        self.activity.insert("end", f"{datetime.now():%H:%M:%S}   {text}\n")
-        lines = int(self.activity.index("end-1c").split(".")[0])
-        if lines > 700:
-            self.activity.delete("1.0", "100.0")
-        self.activity.see("end")
-        self.activity.configure(state="disabled")
+        line = f"{datetime.now():%H:%M:%S}   {text}\n"
+        self.logs.append(line)
+        if len(self.logs) > 700:
+            del self.logs[0]
+        if self.activity is not None and self.activity.winfo_exists():
+            self.activity.configure(state="normal")
+            self.activity.insert("end", line)
+            if int(self.activity.index("end-1c").split(".")[0]) > 701:
+                self.activity.delete("1.0", "2.0")
+            self.activity.see("end")
+            self.activity.configure(state="disabled")
 
     def _job(self, name, *args, urgent=False):
         if urgent:
@@ -359,7 +466,8 @@ class App:
                 kind, value = self.controller.events.get_nowait()
                 if kind == "connection":
                     self.connection = value
-                    self.link_label.set(value or "Disconnected")
+                    connected_port = value and self.mode.get() == "Serial"
+                    self.link_label.set(self.port.get() if connected_port else self.mode.get())
                 elif kind == "pumps":
                     self.pumps = value
                     self._show_pumps()
@@ -367,7 +475,6 @@ class App:
                     self.running_schedule, text = value
                     self.schedule_status.set(text)
                 elif kind == "log":
-                    self._log(value)
                     self._notice(value)
                 elif kind == "error":
                     self._notice(value, True)
@@ -390,32 +497,6 @@ class App:
         except Empty:
             self.root.after(60, self._drain)
 
-    def _mode_changed(self, _=None):
-        self._update_controls()
-
-    def _ports(self):
-        try:
-            from serial.tools.list_ports import comports
-            ports = [port.device for port in sorted(comports())]
-        except (ImportError, OSError) as exc:
-            self._notice(f"Could not list ports. Install pyserial or type the port manually. {exc}", True)
-            return
-        self.port_box.configure(values=ports)
-        if ports and self.port.get() not in ports:
-            self.port.set(ports[0])
-        self._notice("Ports found: " + ", ".join(ports) if ports else "No serial ports found.")
-
-    def _connection_action(self):
-        if self.connection:
-            if self._possibly_running() and not messagebox.askyesno(
-                "Disconnect", "Some pump states are active or unknown. Disconnecting leaves them under "
-                "local control. Disconnect anyway?", parent=self.root
-            ):
-                return
-            self._job("disconnect")
-            return
-        self._job("connect", self.port.get().strip(), int(self.baud.get()), self.mode.get() == "Simulation")
-
     def _scan(self):
         try:
             first, last = address(self.first.get()), address(self.last.get())
@@ -431,91 +512,26 @@ class App:
 
     def _show_pumps(self):
         tree = self.pump_list
-        for key in tree.get_children():
-            if int(key) not in self.pumps:
-                tree.delete(key)
-        for key, pump in sorted(self.pumps.items()):
-            unit = VOLUME_UNITS.get(pump.counter_unit, "")
+        changed = self.pump_pages.keys() != self.pumps.keys()
+        for key in self.pump_pages.keys() - self.pumps.keys():
+            tree.delete(str(key))
+            self.pump_pages.pop(key).destroy()
+        for index, (key, pump) in enumerate(sorted(self.pumps.items())):
             status = "Check pump" if pump.fault and pump.state not in ("A", "?") else STATES[pump.state]
-            values = (
-                f"{key:02d}", status,
-                f"{show_value(pump.infused)} {unit}" if not pump.fault else "—",
-                f"{show_value(pump.withdrawn)} {unit}" if not pump.fault else "—",
-            )
-            if tree.exists(str(key)):
+            values = (f"{key:02d}", status, *volumes(pump))
+            if key not in self.pump_pages:
+                self.pump_pages[key] = PumpPage(self, key)
+                tree.insert("", index, iid=str(key), values=values)
+            else:
                 tree.item(str(key), values=values)
+            self.pump_pages[key].display(pump)
+        if changed:
+            if self.active_address not in self.pumps:
+                self.active_address = min(self.pumps, default=None)
+            if isinstance(self.current_tab, int) and self.current_tab not in self.pumps:
+                self._show_tab("overview")
             else:
-                tree.insert("", "end", iid=str(key), values=values)
-        for index, key in enumerate(sorted(self.pumps)):
-            tree.move(str(key), "", index)
-        if not tree.selection() and self.pumps:
-            tree.selection_set(str(min(self.pumps)))
-        self._show_selected()
-
-    def _pump(self):
-        return self.pumps.get(self.active_address)
-
-    def _show_selected(self):
-        selection = self.pump_list.selection()
-        address = int(selection[0]) if selection else None
-        if address != self.active_address:
-            self.loaded_settings = None
-        self.active_address = address
-        pump = self._pump()
-        state = "Select an address after scanning."
-        progress = None
-        if pump:
-            state = f"{STATES[pump.state]} · Check Activity for details" if pump.fault else STATES[pump.state]
-            if not pump.fault and pump.volume == 0:
-                state += " · Continuous volume setting"
-            progress = pump.progress() if pump.state != "?" and not pump.fault else None
-        self.selected_label.set(f"Pump {address:02d}" if pump else "Pump settings")
-        self.pump_info.set(state)
-        self.pump_status.configure(style="Error.TLabel" if pump and pump.fault else "Panel.TLabel")
-        self.progress.configure(value=progress or 0)
-        self.progress_label.set(f"{progress:.0f}% of target (estimate)" if progress is not None else "No run progress")
-        settings = pump.settings() if pump else ()
-        if self.loaded_settings != settings:
-            self._load_fields(pump, changed_only=self.loaded_settings not in (None, ()))
-        self._update_controls()
-
-    def _load_fields(self, pump, changed_only=False):
-        previous = self.loaded_settings
-        current = self.loaded_settings = pump.settings() if pump else ()
-        updates = (
-            (self.fields["diameter"], (0,), show_value(pump.diameter) if pump else ""),
-            (self.fields["rate"], (1, 2), show_value(pump.rate) if pump else ""),
-            (self.rate_unit, (2,), RATE_UNITS.get(pump.rate_unit, "") if pump else ""),
-            (self.fields["volume"], (3, 4), show_value(pump.volume) if pump else ""),
-            (self.volume_unit, (4,), VOLUME_UNITS.get(pump.volume_unit, "") if pump else ""),
-            (self.fields["direction"], (5,), DIRECTIONS.get(pump.direction, "") if pump else ""),
-        )
-        for field, indexes, value in updates:
-            if not changed_only or not current or any(current[i] != previous[i] for i in indexes):
-                field.set(value)
-
-    def _refresh(self):
-        if self._pump():
-            self._load_fields(self._pump())
-            self._job("refresh", self.active_address)
-
-    def _apply(self, field):
-        pump = self._pump()
-        value = self.fields[field].get()
-        unit = ""
-        try:
-            if field == "direction":
-                value = self._code(DIRECTIONS, value)
-            else:
-                value = number(value)
-                if field == "volume":
-                    unit = pump.volume_unit
-                elif field == "rate":
-                    unit = self._code(RATE_UNITS, self.rate_unit.get())
-        except ValueError as exc:
-            self._notice(str(exc), True)
-            return
-        self._job("set_value", pump.address, field, value, unit)
+                self._draw_tabs()
 
     @staticmethod
     def _code(mapping, label):
@@ -524,103 +540,90 @@ class App:
                 return code
         raise ValueError("Select an option from the list.")
 
-    def _has_draft(self, pump):
-        try:
-            numeric_draft = any(number(self.fields[key].get()) != getattr(pump, key)
-                                for key in ("diameter", "rate", "volume"))
-        except ValueError:
-            return True
-        return (numeric_draft or self.fields["direction"].get() != DIRECTIONS.get(pump.direction, "")
-                or self.rate_unit.get() != RATE_UNITS.get(pump.rate_unit, ""))
+    def _confirm(self, title, text, label, action, alternative=None):
+        panel = self.ui.open()
+        top = row(panel, 0, (1,), self.height)
+        cell(ttk.Label(top, text=title, style="Heading.TLabel"), 0)
+        panel.rowconfigure(1, weight=1)
+        frame = ttk.Frame(panel)
+        frame.grid(row=1, column=0, sticky="nsew")
+        content = tk.Text(frame, height=1, width=1, font=self.font, wrap="word", borderwidth=0,
+                          padx=10, pady=8, foreground=INK)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=content.yview)
+        scroll.pack(side="right", fill="y")
+        content.configure(yscrollcommand=scroll.set)
+        content.insert("1.0", text)
+        content.configure(state="disabled")
+        content.pack(fill="both", expand=True)
+        actions = row(panel, 2, (1, 1, 1) if alternative else (1, 1), self.height)
 
-    def _start(self):
-        pump = self._pump()
-        if self._has_draft(pump):
+        def finish(callback):
+            self.ui.close()
+            callback()
+
+        button(actions, 0, "Cancel", self.ui.close)
+        if alternative:
+            button(actions, 1, alternative[0], lambda: finish(alternative[1]))
+        button(actions, 2 if alternative else 1, label, lambda: finish(action), "Primary.TButton")
+
+    def _connection_action(self):
+        if self.connection:
+            if self._possibly_running():
+                self._confirm("Disconnect", "Some pump states are active or unknown. Disconnecting "
+                              "leaves them under local control.", "Disconnect", lambda: self._job("disconnect"))
+            else:
+                self._job("disconnect")
+            return
+        self._job("connect", self.port.get().strip(), int(self.baud.get()), self.mode.get() == "Simulation")
+
+    def _start(self, address):
+        pump = self.pumps[address]
+        if self.pump_pages[address].has_draft(pump):
             self._notice("Apply the edited settings or use Read to reload them before starting.", True)
             return
-        continuous = pump.volume == 0
-        if continuous and not messagebox.askyesno(
-            "Continuous pumping", f"Pump {pump.address:02d} has zero target volume. Start its "
-            "stored program with continuous pumping configured for this phase?", parent=self.root
-        ):
-            return
-        self._job("start_pump", pump.address, pump.settings(), continuous)
+        if pump.volume == 0:
+            self._confirm("Continuous pumping", f"Pump {address:02d} has zero target volume. "
+                          "Start its stored program with continuous pumping configured for this phase?",
+                          "Start", lambda: self._job("start_pump", address, pump.settings(), True))
+        else:
+            self._job("start_pump", address, pump.settings(), False)
 
     def _start_all(self):
-        if self._pump() and self._has_draft(self._pump()):
-            self._notice("Apply the edited settings or use Read before starting the pump network.", True)
-            return
+        for key, pump in self.pumps.items():
+            if self.pump_pages[key].has_draft(pump):
+                self._notice(f"Pump {key:02d} has edits. Apply them or use Read before starting all pumps.", True)
+                return
         continuous = [f"{pump.address:02d}" for pump in self.pumps.values() if pump.volume == 0]
         text = f"Start or resume the stored programs on all {len(self.pumps)} discovered pumps?"
         if continuous:
             text += "\n\nContinuous volume is set on pumps " + ", ".join(continuous) + "."
-        if messagebox.askyesno("Start all", text, parent=self.root):
-            expected = {pump.address: pump.settings() for pump in self.pumps.values()}
-            self._job("start_all", expected, bool(continuous))
+        expected = {pump.address: pump.settings() for pump in self.pumps.values()}
+        self._confirm("Start all", text, "Start all",
+                      lambda: self._job("start_all", expected, bool(continuous)))
+
+    def _stop_all(self):
+        self.ui.dismiss()
+        self._stop()
 
     def _stop(self, address=None, reset=False):
         self._job("stop", address, reset, urgent=True)
 
-    def _clear(self):
-        pump = self._pump()
-        self._direction_dialog(
-            f"Clear pump {pump.address:02d} counter", "Clear infused", "Clear withdrawn",
-            lambda direction: self._job("clear_counter", pump.address, direction),
-        )
+    def _clear(self, address):
+        self.ui.choose(f"Clear pump {address:02d} counter", {"INF": "Clear infused", "WDR": "Clear withdrawn"},
+                       lambda direction: self._job("clear_counter", address, direction))
 
     def _direction_all(self):
-        self._direction_dialog(
-            "Set direction on all pumps", "Set infuse", "Set withdraw",
-            lambda direction: self._job("batch_settings", "direction",
-                                        [(a, direction, "") for a in self.pumps]),
-        )
-
-    def _direction_dialog(self, title, infusion_label, withdrawal_label, action):
-        dialog = tk.Toplevel(self.root)
-        dialog.title(title)
-        dialog.transient(self.root)
-        dialog.grab_set()
-        frame = ttk.Frame(dialog, padding=14)
-        frame.pack(fill="both", expand=True)
-
-        def finish(direction):
-            dialog.destroy()
-            action(direction)
-
-        ttk.Button(frame, text=infusion_label, command=lambda: finish("INF")).pack(side="left")
-        ttk.Button(frame, text=withdrawal_label, command=lambda: finish("WDR")).pack(side="left", padx=8)
-        ttk.Button(frame, text="Cancel", command=dialog.destroy).pack(side="left")
-        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        self.ui.choose("Set direction on all pumps", {"INF": "Set infuse", "WDR": "Set withdraw"},
+                       lambda direction: self._job("batch_settings", "direction",
+                                                   [(a, direction, "") for a in self.pumps]))
 
     def _legacy(self):
         rates = [(pump.address, legacy_rate(pump.diameter), "MM") for pump in self.pumps.values()]
         preview = "\n".join(f"Pump {a:02d}    {decimal_text(rate)} mL/min" for a, rate, _ in rates)
-        self._choice(
-            "Apply legacy rate estimates",
-            "These targets use the original diameter formula. Check syringe-specific limits before applying.",
-            preview, "Apply rates", lambda: self._job("batch_settings", "rate", rates),
-        )
-
-    def _choice(self, title, explanation, preview, confirm, action):
-        dialog = tk.Toplevel(self.root)
-        dialog.title(title)
-        dialog.transient(self.root)
-        dialog.grab_set()
-        ttk.Label(dialog, text=explanation, wraplength=440, padding=(14, 12)).pack(fill="x")
-        content = tk.Text(dialog, height=min(12, preview.count("\n") + 1), width=57)
-        content.insert("1.0", preview)
-        content.configure(state="disabled")
-        content.pack(fill="both", expand=True, padx=14)
-        buttons = ttk.Frame(dialog, padding=12)
-        buttons.pack(fill="x")
-        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
-
-        def finish():
-            dialog.destroy()
-            action()
-
-        ttk.Button(buttons, text=confirm, command=finish, style="Primary.TButton").pack(side="right", padx=6)
-        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        self._confirm("Apply legacy rate estimates",
+                      "These targets use the original diameter formula. Check syringe-specific limits "
+                      "before applying.\n\n" + preview, "Apply rates",
+                      lambda: self._job("batch_settings", "rate", rates))
 
     def _show_steps(self, index=None):
         tree = self.schedule_list
@@ -630,7 +633,7 @@ class App:
         if index is not None and self.steps:
             tree.selection_set(str(index))
             tree.see(str(index))
-        self.schedule_status.set(f"{len(self.steps)} row(s) · elapsed time from schedule start")
+        self.schedule_status.set(f"{len(self.steps)} row(s) · elapsed time")
         self._update_controls()
 
     def _load(self):
@@ -674,29 +677,45 @@ class App:
             str(self.steps[-1].offset + 10) if self.steps else "0",
             f"{self.active_address or 0:02d}", "", "", "UM", "INF",
         )
-        dialog = tk.Toplevel(self.root)
-        dialog.title("Edit schedule row" if editing else "Add schedule row")
-        dialog.transient(self.root)
-        dialog.grab_set()
-        form = ttk.Frame(dialog, padding=14)
-        form.pack(fill="both", expand=True)
-        fields = [tk.StringVar(value=value) for value in defaults]
-        entries = []
-        for row, name in enumerate(HEADER):
-            ttk.Label(form, text=name).grid(row=row, column=0, sticky="w", padx=(0, 9), pady=4)
-            options = tuple(RATE_UNITS) if row == 4 else ("INF", "WDR") if row == 5 else ()
-            widget = (
-                ttk.Combobox(form, textvariable=fields[row], values=options, state="readonly")
-                if options else ttk.Entry(form, textvariable=fields[row], width=22)
-            )
-            widget.grid(row=row, column=1, sticky="ew")
-            entries.append(widget)
-        notice = ttk.Label(form, text="Time examples   0, 45s, 2m30s\nBare target volumes are in mL.", wraplength=330)
-        notice.grid(row=6, column=0, columnspan=2, sticky="w", pady=(5, 8))
+        panel = self.ui.open()
+        fields = [tk.StringVar(value=v) for v in defaults]
+        native = tk.StringVar(value="Native" if defaults[2].endswith(" native") else "mL")
+        fields[2].set(defaults[2].removesuffix(" native"))
+        fields[4].set(RATE_UNITS[defaults[4]])
+        fields[5].set(DIRECTIONS[defaults[5]])
+        line = row(panel, 0, (3, 1), self.height)
+        cell(ttk.Label(line, text="Edit schedule row" if editing else "Add schedule row",
+                       style="Heading.TLabel"), 0)
+        button(line, 1, "Cancel", self.ui.close)
+        line = row(panel, 1, (18, 35, 22, 25), self.height, True)
+        cell(ttk.Label(line, text="Time"), 0)
+        button(line, 1, fields[0], lambda: self.ui.keyboard("Time · h m s", fields[0], "time"), "Field.TButton")
+        cell(ttk.Label(line, text="Pump", anchor="center"), 2)
+        button(line, 3, fields[1], lambda: self.ui.keyboard("Pump address", fields[1], "address"), "Field.TButton")
+        for i, label in ((2, "Target volume"), (3, "Flow rate")):
+            line = row(panel, i, (32, 38, 30), self.height, True)
+            cell(ttk.Label(line, text=label), 0)
+            button(line, 1, fields[i], lambda k=i, t=label: self.ui.keyboard(t, fields[k]), "Field.TButton")
+            if i == 2:
+                button(line, 2, native, lambda: self.ui.choose(
+                    "Target volume unit", {"mL": "mL", "Native": "Native pump unit"}, native.set),
+                    "Field.TButton")
+            else:
+                button(line, 2, fields[4], lambda: self.ui.choose(
+                    "Flow rate unit", {u: u for u in RATE_UNITS.values()}, fields[4].set), "Field.TButton")
+        line = row(panel, 4, (32, 68), self.height, True)
+        cell(ttk.Label(line, text="Direction"), 0)
+        button(line, 1, fields[5], lambda: self.ui.choose(
+            "Direction", {"Infuse": "Infuse", "Withdraw": "Withdraw"}, fields[5].set), "Field.TButton")
 
         def save():
             try:
-                step = parse_step([field.get() for field in fields])
+                values = [field.get() for field in fields]
+                if native.get() == "Native":
+                    values[2] += " native"
+                values[4] = self._code(RATE_UNITS, values[4])
+                values[5] = self._code(DIRECTIONS, values[5])
+                step = parse_step(values)
                 proposed = self.steps.copy()
                 if index is None:
                     proposed.append(step)
@@ -705,19 +724,16 @@ class App:
                 proposed.sort(key=lambda item: item.offset)
                 validate(proposed)
             except ValueError as exc:
-                notice.configure(text=str(exc), style="Error.TLabel")
+                self._notice(str(exc), True)
                 return
             self.steps = proposed
             self._show_steps(proposed.index(step))
-            dialog.destroy()
+            self.ui.close()
+            self._notice("Schedule row saved.")
 
-        ttk.Button(form, text="Cancel", command=dialog.destroy).grid(row=7, column=0, sticky="w")
-        ttk.Button(form, text="Save row", command=save, style="Primary.TButton").grid(
-            row=7, column=1, sticky="e"
-        )
-        dialog.bind("<Escape>", lambda _: dialog.destroy())
-        dialog.bind("<Return>", lambda _: save())
-        entries[0].focus_set()
+        line = row(panel, 5, (2, 1), self.height)
+        cell(ttk.Label(line, text="Time in seconds or h, m, s"), 0)
+        button(line, 1, "Save row", save, "Primary.TButton")
 
     def _remove(self):
         index = self._step_index()
@@ -739,13 +755,15 @@ class App:
                 unit = VOLUME_UNITS.get(pump.volume_unit, "unit unknown") if pump else "undiscovered"
                 volumes.append(f"{address:02d} ({unit})")
             units = "\n\nNative volume rows use the pump units shown here. " + ", ".join(volumes)
-        if not simulation and not messagebox.askyesno(
-            "Run schedule", f"Run {len(self.steps)} scheduled row(s) on pumps {addresses}? "
-            "The first row can start immediately after the pump checks." + units, parent=self.root
-        ):
-            return
-        self.schedule_status.set("Checking pump programs and volume units…")
-        self._job("start_schedule", tuple(self.steps), expected_native)
+        def start():
+            self.schedule_status.set("Checking pumps…")
+            self._job("start_schedule", tuple(self.steps), expected_native)
+
+        if simulation:
+            start()
+        else:
+            self._confirm("Run schedule", f"Run {len(self.steps)} scheduled row(s) on pumps {addresses}? "
+                          "The first row can start immediately after the pump checks." + units, "Run", start)
 
     def _cancel(self):
         self._job("cancel_schedule", urgent=True)
@@ -754,64 +772,44 @@ class App:
         if self.pending or self.urgent or self.closing:
             self._notice("Wait for the current command, or use Stop all to interrupt it.")
             return
+        self.ui.dismiss()
         if self._possibly_running() or self.running_schedule:
-            choice = messagebox.askyesnocancel(
-                "Close Syringe Pump Control",
-                "Pump motion or a schedule may still be active. Choose Yes to stop and then close, "
-                "or No to close and leave the pumps under local control.", parent=self.root,
-            )
-            if choice is None:
-                return
-            if choice:
+            def stop_and_close():
                 self.closing = True
                 self._stop()
-                return
-        self._job("shutdown")
+
+            self._confirm("Close Syringe Pump Control", "Pump motion or a schedule may still be active. "
+                          "Exiting without stopping leaves the pumps under local control.",
+                          "Stop and exit", stop_and_close, ("Exit only", lambda: self._job("shutdown")))
+        else:
+            self._job("shutdown")
 
     def _update_controls(self):
         busy = bool(self.pending or self.urgent)
         scheduled = self.running_schedule or self.pending == "start_schedule"
         linked = bool(self.connection)
-        serial_setup = self.mode.get() == "Serial" and not linked and not busy
         editable = not busy and not scheduled
-        pump = self._pump()
-        settings = bool(editable and pump and pump.ready and not pump.fault and pump.state == "S")
         all_stopped = bool(self.pumps and all(
             p.ready and not p.fault and p.state == "S" for p in self.pumps.values()
         ))
         ready_all = bool(self.pumps and all(
             p.ready and not p.fault and p.state in ("S", "P") for p in self.pumps.values()
         ))
-        active = pump and pump.state in ("I", "W", "T", "U", "?", "A")
         enabled = {
-            "ports": serial_setup, "connect": not busy and not scheduled,
-            "scan": linked and editable, "start_all": editable and ready_all,
-            "stop_all": bool(self.pumps and not self.urgent),
+            "setup": editable, "connect": editable, "scan": linked and editable,
+            "start_all": editable and ready_all, "stop_all": bool(self.pumps and not self.urgent),
             "direction_all": editable and all_stopped, "legacy": editable and all_stopped,
-            "start": bool(editable and pump and pump.ready and not pump.fault and pump.state in ("S", "P")),
-            "stop": bool(active and not scheduled and not self.urgent),
-            "reset": bool(editable and pump and pump.state == "P"),
-            "refresh": bool(editable and pump),
-            "clear": settings, "load": editable, "save": editable,
-            "add": editable, "edit": editable and self._step_index() is not None,
+            "load": editable, "save": editable, "add": editable,
+            "edit": editable and self._step_index() is not None,
             "remove": editable and self._step_index() is not None,
             "run": bool(editable and linked and self.pumps and self.steps),
             "cancel": bool(scheduled and not self.urgent),
         }
-        for key in self.fields:
-            enabled[key] = settings
-            state = "readonly" if key == "direction" else "normal"
-            self.field_widgets[key].configure(state=state if settings else "disabled")
-        self.unit_box.configure(state="readonly" if settings else "disabled")
-        self.controls["start"].configure(text="Resume" if pump and pump.state == "P" else "Start")
+        for key, page in self.pump_pages.items():
+            page.enable(self.pumps[key], editable, not scheduled and not self.urgent)
         self.controls["connect"].configure(text="Disconnect" if linked else "Connect")
         for key, allowed in enabled.items():
             self.controls[key].configure(state="normal" if allowed else "disabled")
-        self.mode_box.configure(state="readonly" if not linked and not busy else "disabled")
-        self.port_box.configure(state="normal" if serial_setup else "disabled")
-        self.baud_box.configure(state="readonly" if serial_setup else "disabled")
-        for entry in (self.first_entry, self.last_entry):
-            entry.configure(state="normal" if editable else "disabled")
 
 
 if __name__ == "__main__":
